@@ -37,6 +37,24 @@ document.addEventListener("DOMContentLoaded", () => {
         return ['日','月','火','水','木','金','土'][dateObj.getDay()];
     };
 
+    // 【第2弾 1-4】innerHTML へ埋め込むユーザー由来文字列（イベント名・店舗名・分類名）のエスケープ
+    const escapeHtml = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+    // 【第2弾 1-6】バックアップデータの構造検証。復元前に呼び、壊れたデータで上書きしないために使う
+    const validateBackupData = (parsed) => {
+        if (!parsed || typeof parsed !== 'object') return { ok: false, reason: 'データがオブジェクトではありません' };
+        if (!parsed.stores || typeof parsed.stores !== 'object' || Array.isArray(parsed.stores)) return { ok: false, reason: 'stores が見つからないか、形式が正しくありません' };
+        const storeNames = Object.keys(parsed.stores);
+        let categoryCount = 0;
+        for (const name of storeNames) {
+            const st = parsed.stores[name];
+            if (!st || typeof st !== 'object' || Array.isArray(st)) return { ok: false, reason: `店舗「${name}」のデータ形式が正しくありません` };
+            if (!st.categories || typeof st.categories !== 'object' || Array.isArray(st.categories)) return { ok: false, reason: `店舗「${name}」の categories が見つからないか、形式が正しくありません` };
+            categoryCount += Object.keys(st.categories).length;
+        }
+        return { ok: true, storeCount: storeNames.length, categoryCount };
+    };
+
     const initializeDateAndTime = () => {
         const now = new Date();
         const target = new Date(now);
@@ -207,8 +225,8 @@ document.addEventListener("DOMContentLoaded", () => {
                     <div style="display:flex; justify-content:space-between; align-items:center; background:#f2f2f7; padding:12px; border-radius:8px; margin-bottom:8px;">
                         <div>
                             <strong style="color:var(--seven-red); margin-right:8px;">${e.date}</strong> 
-                            <span style="font-weight: bold;">${e.name}</span> 
-                            <span style="font-size: 0.8rem; margin-left: 4px;">(${catLabel})</span> 
+                            <span style="font-weight: bold;">${escapeHtml(e.name)}</span> 
+                            <span style="font-size: 0.8rem; margin-left: 4px;">(${escapeHtml(catLabel)})</span> 
                             <strong style="margin-left: 8px;">×${e.coeff.toFixed(1)}</strong>
                         </div>
                         <button onclick="Events.remove(${e.id})" style="background:none; border:none; font-size:1.4rem; cursor:pointer;">×</button>
@@ -291,7 +309,7 @@ document.addEventListener("DOMContentLoaded", () => {
             container.innerHTML = `
                 <div class="card" style="padding:16px; border: 2px solid var(--border); margin-bottom: 0;">
                     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom: 12px;">
-                        <span style="font-weight:bold; font-size: 1.1rem;">🤖 AI分析情報 <span style="font-size:0.9rem; color:var(--text-sub);">[${cat}]</span></span>
+                        <span style="font-weight:bold; font-size: 1.1rem;">🤖 AI分析情報 <span style="font-size:0.9rem; color:var(--text-sub);">[${escapeHtml(cat)}]</span></span>
                         <span style="font-weight:bold; color:var(--seven-green);">蓄積データ: ${learnedCount}件</span>
                     </div>
                     <div style="margin-bottom: 16px;">
@@ -624,7 +642,11 @@ document.addEventListener("DOMContentLoaded", () => {
             });
             
             ['targetDay', 'maxTemp', 'minTemp', 'customCoeff'].forEach(id => {
-                document.getElementById(id).addEventListener('change', () => Logic.calculate(false, false));
+                document.getElementById(id).addEventListener('change', () => {
+                    // 【第2弾 1-1】気温を手入力したら「気温データなし」状態を解除し、入力値で補正する
+                    if (id === 'maxTemp' || id === 'minTemp') Weather.tempMissing = false;
+                    Logic.calculate(false, false);
+                });
             });
 
             document.getElementById('btn-weather-tmw').addEventListener('click', () => Weather.fetchWeather(1));
@@ -647,6 +669,20 @@ document.addEventListener("DOMContentLoaded", () => {
             document.getElementById('learnDateSelect').addEventListener('change', () => this.onChangeLearnDate());
             document.getElementById('btn-export').addEventListener('click', () => this.exportBackup());
             document.getElementById('btn-import').addEventListener('click', () => this.importBackup());
+
+            // 【第2弾 1-6】ファイル保存・ファイル復元のボタン
+            const exportFileBtn = document.getElementById('btn-export-file');
+            if (exportFileBtn) exportFileBtn.addEventListener('click', () => this.exportBackupFile());
+            const importFileBtn = document.getElementById('btn-import-file');
+            const backupFileInput = document.getElementById('backupFileInput');
+            if (importFileBtn && backupFileInput) {
+                importFileBtn.addEventListener('click', () => backupFileInput.click());
+                backupFileInput.addEventListener('change', () => {
+                    const f = backupFileInput.files && backupFileInput.files[0];
+                    if (f) this.importBackupFile(f);
+                    backupFileInput.value = '';
+                });
+            }
 
             document.getElementById('btn-force-update').addEventListener('click', async () => {
                 try {
@@ -863,16 +899,52 @@ document.addEventListener("DOMContentLoaded", () => {
             if (el) el.style.display = 'none';
         },
         exportBackup() { document.getElementById('backupCode').value = btoa(unescape(encodeURIComponent(JSON.stringify(State.data)))); alert("コードを作成しました！"); },
+        // 【第2弾 1-6】バックアップを .json ファイルとして保存する
+        exportBackupFile() {
+            const blob = new Blob([JSON.stringify(State.data)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            const now = new Date();
+            const ymd = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}`;
+            a.href = url; a.download = `order-simulator-backup-${ymd}.json`;
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            alert("バックアップファイルを保存しました！");
+        },
         importBackup() {
+            let parsed;
             try {
-                const parsed = JSON.parse(decodeURIComponent(escape(atob(document.getElementById('backupCode').value.trim()))));
-                if (parsed && parsed.stores) { State.data = parsed; State.save(); this.init(); alert("データを復元しました！"); }
-            } catch(e) { alert("コードが正しくありません。"); }
+                parsed = JSON.parse(decodeURIComponent(escape(atob(document.getElementById('backupCode').value.trim()))));
+            } catch(e) { alert("コードが正しくありません。"); return; }
+            this.applyImportedData(parsed);
+        },
+        // 【第2弾 1-6】ファイルから読み込んで復元する
+        importBackupFile(file) {
+            const reader = new FileReader();
+            reader.onload = () => {
+                let parsed;
+                try { parsed = JSON.parse(reader.result); }
+                catch(e) { alert("ファイルを読み込めませんでした。JSON形式のバックアップファイルを選んでください。"); return; }
+                this.applyImportedData(parsed);
+            };
+            reader.onerror = () => alert("ファイルの読み込みに失敗しました。");
+            reader.readAsText(file);
+        },
+        // 【第2弾 1-6】復元の共通処理：構造検証 → 確認（店舗数・分類総数）→ 現在データの自動退避 → 適用
+        applyImportedData(parsed) {
+            const v = validateBackupData(parsed);
+            if (!v.ok) { alert(`データを復元できません：${v.reason}`); return; }
+            if (!confirm(`このデータを復元しますか？\n店舗数：${v.storeCount}／分類総数：${v.categoryCount}\n現在のデータは復元前に自動で退避されます。`)) return;
+            try { localStorage.setItem('oms_unified_state_v2_before_import', JSON.stringify(State.data)); }
+            catch(e) { console.error("復元前の退避に失敗しました", e); }
+            State.data = parsed; State.save(); this.init(); alert("データを復元しました！");
         }
     };
     window.UI = UI; 
 
     const Weather = {
+        // 【第2弾 1-1】直近の天気取得で気温が取れなかった場合に true。true の間は気温係数を 1.0（補正なし）で計算する
+        tempMissing: false,
         restoreStoreWeather() {
             const store = State.data.currentStore; if (!store || !State.data.stores[store]) return;
             const pref = State.data.stores[store].prefecture; const city = State.data.stores[store].cityArea;
@@ -933,6 +1005,15 @@ document.addEventListener("DOMContentLoaded", () => {
                 const res = await fetch(`https://www.jma.go.jp/bosai/forecast/data/forecast/${prefCode}.json`);
                 if (!res.ok) throw new Error("Network response was not ok");
                 const data = await res.json();
+
+                // 【第2弾 1-1】指定エリアが予報データに無い場合は、別地域の天気で計算せず警告を出して止める
+                // （エリア一覧の取得元である data[0].timeSeries[0].areas に存在するかで判定する）
+                const primaryAreas = (data[0] && data[0].timeSeries && data[0].timeSeries[0] && data[0].timeSeries[0].areas) || [];
+                if (!primaryAreas.some(a => a.area && a.area.code === areaCode)) {
+                    const disp = document.getElementById('weather-display');
+                    if (disp) { disp.style.display = 'block'; disp.innerText = '⚠ 指定エリアの予報が取得できていません'; }
+                    return;
+                }
                 
                 let weatherText = "不明", pop = 0;
                 let tMax = "", tMin = "";
@@ -941,7 +1022,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 for (let block of data) {
                     if (!block.timeSeries) continue;
                     for (let ts of block.timeSeries) {
-                        let aData = ts.areas.find(a => a.area.code === areaCode) || ts.areas[0];
+                        // 【第2弾 1-1】先頭エリアへの黙示フォールバックは廃止。見つからない系列は読み飛ばす
+                        let aData = ts.areas.find(a => a.area.code === areaCode);
                         if (!aData) continue;
                         
                         let idx = ts.timeDefines.findIndex(t => t.startsWith(tDateStr));
@@ -988,20 +1070,28 @@ document.addEventListener("DOMContentLoaded", () => {
 
                 if (tMin !== "") document.getElementById('minTemp').value = Math.round(parseFloat(tMin));
                 if (tMax !== "") document.getElementById('maxTemp').value = Math.round(parseFloat(tMax));
-                
+
+                // 【第2弾 1-1】最高・最低のどちらかが取れなかったら「気温データなし」とし、気温係数を 1.0 で計算する
+                // （従来は未取得のまま初期値25℃/15℃で補正が進んでいた経路を塞ぐ。手入力されたら change イベントで解除される）
+                const tempsMissing = (tMax === "" || tMin === "");
+                this.tempMissing = tempsMissing;
+
                 document.getElementById('popRate').value = pop;
-                
+
                 let icon = '⛅';
                 if (/大雨|豪雨|暴風|大雪/.test(weatherText)) icon='🌧️';
                 else if (/雨|雪/.test(weatherText)) icon='🌦️';
                 else if (/晴|曇/.test(weatherText)) icon='☀️';
 
                 const disp = document.getElementById('weather-display'); disp.style.display = 'block';
-                disp.innerText = `${icon} ${weatherText.replace(/　/g, ' ').substring(0,15)} / 降水確率: ${pop}%`;
+                disp.innerText = `${icon} ${weatherText.replace(/　/g, ' ').substring(0,15)} / 降水確率: ${pop}%` + (tempsMissing ? ' / 気温データなし' : '');
                 Logic.calcWeatherCoeff(); Logic.calculate(false, false);
-                
-            } catch (e) { 
+
+            } catch (e) {
                 console.error(e);
+                // 【第2弾 1-1】取得失敗をコンソールだけでなく画面にも出す
+                const disp = document.getElementById('weather-display');
+                if (disp) { disp.style.display = 'block'; disp.innerText = '⚠ 天気の取得に失敗しました。通信環境を確認してください'; }
             } finally { 
                 if (btn) { btn.innerText = originalText; btn.disabled = false; }
             }
@@ -1038,22 +1128,52 @@ document.addEventListener("DOMContentLoaded", () => {
             return 1.0;
         },
         getTempCoeff(dateStr, catVal, maxTemp, minTemp) {
+            // 【第2弾 1-3】message に実際に通った分岐の内容を入れる（係数の数値計算は従来どおり一切変更なし）
             let coeff = 1.0, fixed = 0, msg = "";
             const currentMonth = new Date(dateStr || new Date()).getMonth() + 1; 
             
             if (catVal === "調理麺") {
                 if (maxTemp >= 26) {
                     coeff = 1.0; fixed = (Math.min(35, Math.floor(maxTemp)) - 26) * 3;
-                    if (currentMonth >= 10 || currentMonth <= 4) fixed = Math.round(fixed * 0.5); 
-                } else if (maxTemp >= 20) coeff = 1.0 + ((maxTemp - 20) * 0.02);
-                else if (maxTemp < 10 && (currentMonth < 11 && currentMonth > 2)) coeff = 1.0 - 0.10 - ((10 - maxTemp) * 0.04);
+                    let winterHalved = false;
+                    if (currentMonth >= 10 || currentMonth <= 4) { fixed = Math.round(fixed * 0.5); winterHalved = true; }
+                    msg = `最高気温${maxTemp}℃：調理麺に固定加算 +${fixed}個を適用` + (winterHalved ? '（冬季のため加算は半分に調整）' : '');
+                } else if (maxTemp >= 20) {
+                    coeff = 1.0 + ((maxTemp - 20) * 0.02);
+                    msg = `最高気温${maxTemp}℃：調理麺の気温補正を適用`;
+                } else if (maxTemp < 10 && (currentMonth < 11 && currentMonth > 2)) {
+                    coeff = 1.0 - 0.10 - ((10 - maxTemp) * 0.04);
+                    msg = `最高気温${maxTemp}℃：調理麺の気温補正を適用（低温で需要減）`;
+                } else {
+                    msg = `最高気温${maxTemp}℃：調理麺の気温補正なし`;
+                }
             } else if (["サラダ", "カップデリ"].includes(catVal)) {
-                if (maxTemp > 25) coeff = 1.0 + ((maxTemp - 25) * 0.03);
+                if (maxTemp > 25) {
+                    coeff = 1.0 + ((maxTemp - 25) * 0.03);
+                    msg = `最高気温${maxTemp}℃：${catVal}の気温補正を適用`;
+                } else {
+                    msg = `最高気温${maxTemp}℃：${catVal}の気温補正なし`;
+                }
             } else if (["カップ麺", "グラタンドリア", "チルド弁当"].includes(catVal)) {
-                if (minTemp < 10) coeff = 1.0 + ((10 - minTemp) * 0.03);
-                if (maxTemp > 25) coeff -= ((maxTemp - 25) * 0.02);
+                const parts = [];
+                if (minTemp < 10) { coeff = 1.0 + ((10 - minTemp) * 0.03); parts.push(`最低気温${minTemp}℃で上方補正`); }
+                if (maxTemp > 25) { coeff -= ((maxTemp - 25) * 0.02); parts.push(`最高気温${maxTemp}℃で下方補正`); }
+                msg = parts.length ? `${catVal}：${parts.join('・')}を適用` : `${catVal}：気温補正なし`;
             }
-            return { coeff: Math.max(0.3, Math.min(2.5, coeff)), fixedBoost: fixed, message: msg };
+            const finalCoeff = Math.max(0.3, Math.min(2.5, coeff));
+            if (msg && finalCoeff !== 1.0) msg += `（気温係数 ×${finalCoeff.toFixed(2)}）`;
+            return { coeff: finalCoeff, fixedBoost: fixed, message: msg };
+        },
+        // 【第2弾 1-2】矛盾した入力の警告文を返す純関数（計算は止めない・表示専用）
+        checkInputWarnings(values, learnedCount) {
+            const warnings = [];
+            const labels = { avgSales: '平均販売数', currentStock: '現在庫', maxSales: '上限販売数', minSales: '下限販売数', avgWaste: '平均廃棄数', avgShortageRate: '平均欠品率', minDisplayQty: '最低陳列数', maxTemp: '最高気温', minTemp: '最低気温', popRate: '降水確率' };
+            const num = (id) => { const v = parseFloat(values ? values[id] : ''); return isNaN(v) ? null : v; };
+            const maxS = num('maxSales'), minS = num('minSales');
+            if (maxS !== null && minS !== null && maxS < minS) warnings.push('上限販売数が下限販売数を下回っています');
+            Object.keys(labels).forEach(id => { const v = num(id); if (v !== null && v < 0) warnings.push(`${labels[id]}に負数が入力されています`); });
+            if (num('avgSales') === 0 && learnedCount > 0) warnings.push('平均販売数が0ですが、学習済みの履歴があります');
+            return warnings;
         },
         getEventCoeff(dateStr, catVal, store) {
             let coeff = 1.0; let msgs = [];
@@ -1166,7 +1286,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 diffShort = shortage > 20 ? shortage - 20 : (shortage > 5 ? shortage * 0.5 : shortage);
             }
             
-            const tInfo = this.getTempCoeff(dateStr, cat, maxT, minT);
+            // 【第2弾 1-1】気温データが取得できなかった場合は、初期値（25℃/15℃）で補正せず気温係数1.0で計算する
+            const tInfo = Weather.tempMissing
+                ? { coeff: 1.0, fixedBoost: 0, message: '気温データなしのため、気温補正なし（×1.00）で計算しました' }
+                : this.getTempCoeff(dateStr, cat, maxT, minT);
             const maxS = parseFloat(document.getElementById('maxSales').value) || 0;
             const minS = parseFloat(document.getElementById('minSales').value) || 0;
             const stdDev = (Math.max(maxS, minS) - Math.min(maxS, minS)) / 4 * shortR;
@@ -1207,6 +1330,20 @@ document.addEventListener("DOMContentLoaded", () => {
             else { learnMsgEl.style.display = 'none'; }
 
             document.getElementById('resTempMessage').innerText = temp.message;
+
+            // 【第2弾 1-2】矛盾した入力への警告（該当時のみ表示・計算は止めない）
+            const warnEl = document.getElementById('resInputWarning');
+            if (warnEl) {
+                const inputVals = {};
+                ['avgSales','currentStock','maxSales','minSales','avgWaste','avgShortageRate','minDisplayQty','maxTemp','minTemp','popRate'].forEach(id => {
+                    const el = document.getElementById(id);
+                    if (el) inputVals[id] = el.value;
+                });
+                const warnings = this.checkInputWarnings(inputVals, learnedCount);
+                if (warnings.length > 0) { warnEl.innerText = warnings.map(w => `⚠ ${w}`).join('\n'); warnEl.style.display = 'block'; }
+                else { warnEl.innerText = ''; warnEl.style.display = 'none'; }
+            }
+
             document.getElementById('resAdjSales').innerText = Math.ceil(predRaw);
             document.getElementById('resOrderQty').innerText = order;
             
@@ -1229,11 +1366,11 @@ document.addEventListener("DOMContentLoaded", () => {
             if (originalCategory) { document.getElementById('categoryName').value = originalCategory; UI.onCategoryChange('simulator'); }
 
             const container = document.getElementById('allResultsContainer');
-            let html = `<div style="font-size: 1.2rem; font-weight: bold; margin-bottom: 16px;">${store}</div>`;
+            let html = `<div style="font-size: 1.2rem; font-weight: bold; margin-bottom: 16px;">${escapeHtml(store)}</div>`;
             results.forEach(r => {
                 html += `
                     <div style="background:#f2f2f7; padding:16px; border-radius:8px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
-                        <div style="font-weight:bold; font-size:1.1rem;">${r.cat}</div>
+                        <div style="font-weight:bold; font-size:1.1rem;">${escapeHtml(r.cat)}</div>
                         <div style="text-align:right;">
                             <div style="font-size:0.9rem; color:var(--text-sub);">予測: ${r.pred}</div>
                             <div style="font-size:1.4rem; font-weight:bold; color:var(--seven-red);">発注: ${r.order} <span style="font-size:0.9rem;">個</span></div>
