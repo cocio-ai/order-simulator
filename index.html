@@ -4,7 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>発注simulator PRO</title>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link rel="manifest" href="manifest.json">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
     <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
     
     <style>
@@ -284,6 +285,7 @@
                         <span id="resMultipliers" style="font-size:0.9rem; color:var(--text-sub); display:block; margin-top:6px; font-weight: 700;"></span>
                         <div id="resEventMessage" style="color:var(--seven-green); font-weight:800; margin-top:12px; display:none; background:#e8f5e9; padding:8px; border-radius:6px;"></div>
                         <div id="resLearningMessage" style="font-weight:800; margin-top:8px; display:none;"></div>
+                        <div id="resInputWarning" style="color:#d32f2f; font-weight:800; margin-top:8px; display:none; background:#fdecea; padding:8px; border-radius:6px; white-space:pre-line;"></div>
                         <div id="resTempMessage" style="color:var(--seven-blue); font-weight:800; margin-top:8px;"></div>
                     </div>
                 </div>
@@ -378,6 +380,11 @@
                     <button class="btn btn-outline" id="btn-export">コードを作成</button>
                     <button class="btn btn-success" id="btn-import">データを復元</button>
                 </div>
+                <div class="grid-2" style="margin-top:12px;">
+                    <button class="btn btn-outline" id="btn-export-file">ファイルに保存</button>
+                    <button class="btn btn-outline" id="btn-import-file">ファイルから復元</button>
+                </div>
+                <input type="file" id="backupFileInput" accept=".json,application/json" style="display:none;">
             </div>
             <div class="card">
                 <button class="btn btn-outline" id="btn-force-update">アプリを最新版に更新</button>
