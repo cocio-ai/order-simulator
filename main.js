@@ -80,9 +80,36 @@ document.addEventListener("DOMContentLoaded", () => {
                         }
                     });
                 }
+                this.pruneOldHistory();
             } catch(e) { console.error("Load Error"); }
         },
-        save() { try { localStorage.setItem('oms_unified_state_v2', JSON.stringify(this.data)); UI.showSaveIndicator(); } catch(e){} },
+        // 【#3修正】履歴の保持上限：対象日が90日より古いレコードを間引く（直近の学習データは残る）
+        pruneOldHistory() {
+            if (!this.data || !this.data.stores) return;
+            const cutoff = new Date(); cutoff.setDate(cutoff.getDate() - 90);
+            const cutoffStr = cutoff.getFullYear() + "-" + String(cutoff.getMonth() + 1).padStart(2, '0') + "-" + String(cutoff.getDate()).padStart(2, '0');
+            Object.values(this.data.stores).forEach(store => {
+                if (!store || !store.categories) return;
+                Object.values(store.categories).forEach(cat => {
+                    if (!cat || !cat.history) return;
+                    Object.keys(cat.history).forEach(dStr => {
+                        if (/^\d{4}-\d{2}-\d{2}$/.test(dStr) && dStr < cutoffStr) delete cat.history[dStr];
+                    });
+                });
+            });
+        },
+        // 【#3修正】保存失敗を握りつぶさず、画面に警告バナーを出す。成功時は保存インジケーターを表示する
+        save() {
+            this.pruneOldHistory();
+            try {
+                localStorage.setItem('oms_unified_state_v2', JSON.stringify(this.data));
+                UI.hideSaveError();
+                UI.showSaveIndicator();
+            } catch(e) {
+                console.error("Save Error", e);
+                UI.showSaveError();
+            }
+        },
         ensureStore(storeName) {
             if (!storeName) return;
             if (!this.data.stores[storeName]) this.data.stores[storeName] = { prefecture: "230000", cityArea: "", categories: {}, events: [] };
@@ -117,7 +144,8 @@ document.addEventListener("DOMContentLoaded", () => {
             };
             this.save();
         },
-        saveHistory(targetDateStr, predQty) {
+        // 【フェーズ0】朝在庫（現在庫入力値）と販売可能数（朝在庫＋発注数）も同じレコードに記録する。記録のみで発注量は変えない
+        saveHistory(targetDateStr, predQty, morningStock, orderQty) {
             if(!targetDateStr || isNaN(predQty)) return;
             const store = this.data.currentStore; const cat = this.data.currentCategory;
             if (!store || !cat) return;
@@ -130,9 +158,15 @@ document.addEventListener("DOMContentLoaded", () => {
             const existing = this.data.stores[store].categories[cat].history[targetDateStr];
             if (existing && typeof existing === 'object' && existing.isLearned) return; 
 
-            this.data.stores[store].categories[cat].history[targetDateStr] = {
+            const record = {
                 pred: predQty, orderDate: proposalDateStr, isLearned: false, actual: ""        
             };
+            const ms = parseInt(morningStock); const oq = parseInt(orderQty);
+            if (!isNaN(ms) && !isNaN(oq)) {
+                record.morningStock = ms;
+                record.available = ms + oq;
+            }
+            this.data.stores[store].categories[cat].history[targetDateStr] = record;
             this.save();
         }
     };
@@ -462,6 +496,71 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     };
 
+    // ==========================================
+    // 【フェーズ1】KM参考値（表示専用）
+    // 予測・実績・朝在庫の3点がそろった学習済みレコードだけを使い、
+    // 需要律速の日は「正確な観測」、在庫律速の日は「下限」として
+    // Kaplan-Meier型の平均から係数の参考値を出す。
+    // ★この値は表示だけに使い、発注計算（Logic.calculate / recalcCoeff）には一切使わない（フェーズ2で切替予定）
+    // ==========================================
+    const KmStats = {
+        // 右側打ち切りデータの平均を Kaplan-Meier で推定（verify2.py の km_mean と同じ考え方。分布の形は仮定しない）
+        // obs: [{ v: 比率, exact: 正確に観測できたか }]。exact=false は「需要はこの比率以上」という下限情報
+        kmMean(obs) {
+            if (!obs || obs.length === 0) return null;
+            const round3 = (v) => Math.round(v * 1000) / 1000;
+            const pts = [...new Set(obs.filter(o => o.exact).map(o => round3(o.v)))].sort((a, b) => a - b);
+            let S = 1.0, prev = 0.0, mean = 0.0;
+            pts.forEach(x => {
+                mean += S * (x - prev);
+                let n = 0, d = 0;
+                obs.forEach(o => {
+                    const rv = round3(o.v);
+                    if (rv >= x) n++;
+                    if (o.exact && rv === x) d++;
+                });
+                if (n > 0) S *= (1.0 - d / n);
+                prev = x;
+            });
+            const mx = Math.max(...obs.map(o => o.v));
+            if (mx > prev) mean += S * (mx - prev);
+            return mean;
+        },
+        // 戻り値: { count, kmValue(0.8〜1.2クランプ済み), demandDays, mae, bias } / カテゴリが無ければ null
+        compute(store, cat) {
+            const catData = State.data.stores[store]?.categories[cat];
+            if (!catData) return null;
+            const history = catData.history || {};
+            const currentCoeff = parseFloat(catData.learnedCoeff) || 1.0;
+            const obs = [];
+            let demandDays = 0, errSum = 0, biasSum = 0;
+            Object.values(history).forEach(h => {
+                if (!h || typeof h !== 'object' || !h.isLearned) return;
+                if (typeof h.morningStock === 'undefined' || typeof h.available === 'undefined') return; // 3点データなし（旧記録・手動学習）は分類不能として除外
+                const pred = parseFloat(h.pred); const act = parseFloat(h.actual); const avail = parseFloat(h.available);
+                if (isNaN(pred) || pred <= 0 || isNaN(act) || isNaN(avail)) return;
+                const basePred = pred / currentCoeff; // 補正なしの基準予測
+                if (!(basePred > 0)) return;
+                if (act < avail) {
+                    obs.push({ v: act / basePred, exact: true });   // 需要律速：実績＝需要（正確な観測）
+                    demandDays++; errSum += Math.abs(act - pred); biasSum += (pred - act);
+                } else {
+                    obs.push({ v: avail / basePred, exact: false }); // 在庫律速：需要は販売可能数以上（下限のみ）
+                }
+            });
+            if (obs.length === 0) return { count: 0, kmValue: null, demandDays: 0, mae: null, bias: null };
+            const raw = this.kmMean(obs);
+            return {
+                count: obs.length,
+                kmValue: raw === null ? null : Math.max(0.8, Math.min(1.2, raw)),
+                demandDays: demandDays,
+                mae: demandDays > 0 ? errSum / demandDays : null,
+                bias: demandDays > 0 ? biasSum / demandDays : null
+            };
+        }
+    };
+    window.KmStats = KmStats;
+
     const UI = {
         init() {
             initializeDateAndTime(); this.renderStoreDatalist();
@@ -582,6 +681,7 @@ document.addEventListener("DOMContentLoaded", () => {
         },
 
         updateLearnHistoryUI() {
+            this.renderKmReference();
             const store = State.data.currentStore; const cat = State.data.currentCategory;
             const select = document.getElementById('learnDateSelect');
             if(!store || !cat || !select) return;
@@ -596,6 +696,17 @@ document.addEventListener("DOMContentLoaded", () => {
                 dates.forEach(d => {
                     let h = history[d]; let p = typeof h === 'object' ? h.pred : h;
                     let label = `${new Date(d).getMonth()+1}/${new Date(d).getDate()} (予測: ${p}個)`;
+                    // 【フェーズ1】3点（予測・実績・朝在庫）と区分をラベルに追加表示する
+                    if (h && typeof h === 'object') {
+                        const act = parseFloat(h.actual);
+                        if (h.isLearned && !isNaN(act)) label += ` / 実績: ${act}個`;
+                        if (typeof h.morningStock !== 'undefined' && h.morningStock !== null && h.morningStock !== "") label += ` / 朝在庫: ${h.morningStock}個`;
+                        if (h.isLearned && !isNaN(act)) {
+                            const avail = parseFloat(h.available);
+                            if (!isNaN(avail)) label += (act < avail) ? ' [需要律速]' : ' [在庫律速]';
+                            else label += ' [分類不能]';
+                        }
+                    }
                     if (h.isLearned) label = `✅ [学習済] ${label}`;
                     select.appendChild(new Option(label, d));
                 });
@@ -603,6 +714,36 @@ document.addEventListener("DOMContentLoaded", () => {
             }
             if (currentSelected && Array.from(select.options).some(o => o.value === currentSelected)) select.value = currentSelected;
             this.onChangeLearnDate();
+        },
+
+        // 【フェーズ1】KM参考値と、需要律速の日だけで計算した誤差を「AI学習補正」の近くに表示する（表示専用・発注には使わない）
+        renderKmReference() {
+            const coeffEl = document.getElementById('currentLearnedCoeffText');
+            if (!coeffEl) return;
+            let box = document.getElementById('kmReferenceBox');
+            if (!box) {
+                box = document.createElement('div');
+                box.id = 'kmReferenceBox';
+                box.style.cssText = 'margin-top:10px; font-size:0.85rem; color:var(--text-sub); line-height:1.6; text-align:center;';
+                const host = coeffEl.closest('.form-group') || coeffEl.parentElement;
+                if (host) host.appendChild(box); else return;
+            }
+            const store = State.data.currentStore; const cat = State.data.currentCategory;
+            if (!store || !cat) { box.innerHTML = ''; return; }
+            const stats = KmStats.compute(store, cat);
+            if (!stats || stats.count === 0) {
+                box.innerHTML = 'KM参考値：データ蓄積中（0/14件）<br>※予測・実績・朝在庫の3点記録がたまると表示されます';
+                return;
+            }
+            let html = '';
+            if (stats.count >= 14 && stats.kmValue !== null) html += `KM参考値：× ${stats.kmValue.toFixed(2)}（参考表示・発注には未使用）`;
+            else html += `KM参考値：データ蓄積中（${stats.count}/14件）`;
+            if (stats.demandDays > 0 && stats.mae !== null) {
+                html += `<br>需要律速日の誤差：平均誤差 ${stats.mae.toFixed(1)}個 / バイアス ${stats.bias >= 0 ? '+' : ''}${stats.bias.toFixed(1)}個（予測−実績）`;
+            } else {
+                html += '<br>需要律速日の誤差：―（需要律速の記録なし）';
+            }
+            box.innerHTML = html;
         },
 
         onChangeLearnDate() {
@@ -688,9 +829,39 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (el) el.value = parseFloat(data.ratios[d] || 1.0).toFixed(1);
             });
             Logic.updateDateUI();
+            this.renderKmReference();
         },
 
-        showSaveIndicator() {},
+        // 【#3修正】保存成功時に短く「保存しました」と表示する（トースト）
+        showSaveIndicator() {
+            let el = document.getElementById('saveIndicatorToast');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'saveIndicatorToast';
+                el.style.cssText = 'position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:rgba(30,30,30,0.88); color:#fff; padding:10px 20px; border-radius:20px; font-size:0.95rem; font-weight:bold; z-index:10000; opacity:0; pointer-events:none; transition:opacity 0.3s;';
+                document.body.appendChild(el);
+            }
+            el.innerText = '✓ 保存しました';
+            el.style.opacity = '1';
+            if (this._saveToastTimer) clearTimeout(this._saveToastTimer);
+            this._saveToastTimer = setTimeout(() => { el.style.opacity = '0'; }, 1500);
+        },
+        // 【#3修正】保存失敗時に画面上部へ固定の警告バナーを出す（alert連発はしない）
+        showSaveError() {
+            let el = document.getElementById('saveErrorBanner');
+            if (!el) {
+                el = document.createElement('div');
+                el.id = 'saveErrorBanner';
+                el.style.cssText = 'position:fixed; top:0; left:0; right:0; background:#d32f2f; color:#fff; padding:14px 16px; font-size:1rem; font-weight:900; text-align:center; z-index:10001; box-shadow:0 2px 8px rgba(0,0,0,0.3);';
+                el.innerText = '⚠️ データの保存に失敗しました。端末の空き容量不足の可能性があります。バックアップの書き出しをおすすめします。';
+                document.body.appendChild(el);
+            }
+            el.style.display = 'block';
+        },
+        hideSaveError() {
+            const el = document.getElementById('saveErrorBanner');
+            if (el) el.style.display = 'none';
+        },
         exportBackup() { document.getElementById('backupCode').value = btoa(unescape(encodeURIComponent(JSON.stringify(State.data)))); alert("コードを作成しました！"); },
         importBackup() {
             try {
@@ -988,9 +1159,12 @@ document.addEventListener("DOMContentLoaded", () => {
             const trendInfo = TrendEngine.getTrendCoeff(store, cat);
 
             let shortR = 1.0, diffShort = 0;
-            if (shortage > 20) { shortR = 1.03 + ((shortage-20)*0.004); diffShort = shortage-20; }
-            else if (shortage > 5) { shortR = 1.0 + (shortage*0.002); diffShort = shortage*0.5; }
-            else if (shortage > 0) { shortR = 1.01; diffShort = shortage; }
+            if (shortage > 0) {
+                // 【#5修正】旧区分式は20%で×1.04・21%で×1.034と逆転していたため、単調非減少な1本の式に置換。
+                // 0<欠品率<=5%は旧来どおり×1.01、5%超は0.2%/ptで増え、20%で上限×1.04に達して頭打ち（補正を強める変更ではない）
+                shortR = 1.0 + Math.min(0.04, Math.max(0.01, shortage * 0.002));
+                diffShort = shortage > 20 ? shortage - 20 : (shortage > 5 ? shortage * 0.5 : shortage);
+            }
             
             const tInfo = this.getTempCoeff(dateStr, cat, maxT, minT);
             const maxS = parseFloat(document.getElementById('maxSales').value) || 0;
@@ -1016,7 +1190,7 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
             if(!silent) this.renderUI(cat, finalDemandRaw, finalOrder, dayR, weathR, tInfo, evInfo, trendInfo, learnedCount, learnR);
-            if(saveHist) State.saveHistory(dateStr, Math.ceil(finalDemandRaw));
+            if(saveHist) State.saveHistory(dateStr, Math.ceil(finalDemandRaw), currentStock, finalOrder);
             return { cat: cat, pred: Math.ceil(finalDemandRaw), order: finalOrder };
         },
 
