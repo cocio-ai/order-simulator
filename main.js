@@ -1009,7 +1009,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 // 【第2弾 1-1】指定エリアが予報データに無い場合は、別地域の天気で計算せず警告を出して止める
                 // （エリア一覧の取得元である data[0].timeSeries[0].areas に存在するかで判定する）
                 const primaryAreas = (data[0] && data[0].timeSeries && data[0].timeSeries[0] && data[0].timeSeries[0].areas) || [];
-                if (!primaryAreas.some(a => a.area && a.area.code === areaCode)) {
+                const areaIdx = primaryAreas.findIndex(a => a.area && a.area.code === areaCode);
+                if (areaIdx === -1) {
                     const disp = document.getElementById('weather-display');
                     if (disp) { disp.style.display = 'block'; disp.innerText = '⚠ 指定エリアの予報が取得できていません'; }
                     return;
@@ -1022,8 +1023,12 @@ document.addEventListener("DOMContentLoaded", () => {
                 for (let block of data) {
                     if (!block.timeSeries) continue;
                     for (let ts of block.timeSeries) {
-                        // 【第2弾 1-1】先頭エリアへの黙示フォールバックは廃止。見つからない系列は読み飛ばす
-                        let aData = ts.areas.find(a => a.area.code === areaCode);
+                        // 【緊急修正 2026-12-04】気象庁データでは気温系列・週間予報のエリアコード体系が天気系列と異なる
+                        // （例：愛知の気温は地点コード 名古屋51106／豊橋51331、週間は県コード230000）。
+                        // 完全一致が無い系列は「系列が1件だけならそれ」「天気エリアと同じ並び順の地点」を対応付け、
+                        // それでも対応付けられない系列だけを読み飛ばす（旧来の areas[0] 決め打ちより東部等で正確）。
+                        let aData = ts.areas.find(a => a.area.code === areaCode)
+                            || (ts.areas.length === 1 ? ts.areas[0] : ts.areas[areaIdx]);
                         if (!aData) continue;
                         
                         let idx = ts.timeDefines.findIndex(t => t.startsWith(tDateStr));
