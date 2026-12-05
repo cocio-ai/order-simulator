@@ -1,5 +1,5 @@
 // キャッシュ名にバージョンを持たせ、更新時は activate で旧キャッシュを掃除する
-const CACHE_NAME = 'order-simulator-v3';
+const CACHE_NAME = 'order-simulator-v4';
 const urlsToCache = [
 './index.html',
 './style.css',
