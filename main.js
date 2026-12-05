@@ -1240,15 +1240,14 @@ document.addEventListener("DOMContentLoaded", () => {
             if (isNaN(act) || !pred || pred <= 0) return alert("予測数と実際の販売数を入力してください。");
 
             if (targetDateStr !== 'manual') {
+                // 【納品数対応 2026-12-06・必須化】履歴と紐づく学習では納品数の入力を必須とする。
+                // 分類は「朝在庫＋納品数」で行う（発注計算自体は変えない）
+                const dEl = document.getElementById('fbDelivered');
+                const dVal = dEl ? parseFloat(dEl.value) : NaN;
+                if (isNaN(dVal) || dVal < 0) return alert("実際の納品数を入力してください。");
                 const histItem = State.data.stores[store].categories[cat].history[targetDateStr];
                 if (typeof histItem === 'object') {
-                    histItem.isLearned = true; histItem.actual = act;
-                    // 【納品数対応 2026-12-06】実際の納品数が入力されていれば記録し、分類は「朝在庫＋納品数」で行う。
-                    // 空欄なら delivered を消し、従来通り「朝在庫＋提案数」で分類する（発注計算自体は変えない）
-                    const dEl = document.getElementById('fbDelivered');
-                    const dVal = dEl ? parseFloat(dEl.value) : NaN;
-                    if (!isNaN(dVal) && dVal >= 0) histItem.delivered = dVal;
-                    else delete histItem.delivered;
+                    histItem.isLearned = true; histItem.actual = act; histItem.delivered = dVal;
                 }
                 else State.data.stores[store].categories[cat].history[targetDateStr] = { pred: histItem, actual: act, isLearned: true };
                 this.recalcCoeff(store, cat);
