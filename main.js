@@ -522,6 +522,15 @@ document.addEventListener("DOMContentLoaded", () => {
     // ★この値は表示だけに使い、発注計算（Logic.calculate / recalcCoeff）には一切使わない（フェーズ2で切替予定）
     // ==========================================
     const KmStats = {
+        // 【納品数対応 2026-12-06】実効の販売可能数。納品数が記録されていれば「朝在庫＋納品数」、
+        // 無ければ従来の「朝在庫＋提案数」(available) を使う。分類はすべてこの値で行う
+        effectiveAvailable(h) {
+            const ms = parseFloat(h.morningStock);
+            const dl = parseFloat(h.delivered);
+            if (!isNaN(ms) && !isNaN(dl)) return ms + dl;
+            const av = parseFloat(h.available);
+            return isNaN(av) ? NaN : av;
+        },
         // 右側打ち切りデータの平均を Kaplan-Meier で推定（verify2.py の km_mean と同じ考え方。分布の形は仮定しない）
         // obs: [{ v: 比率, exact: 正確に観測できたか }]。exact=false は「需要はこの比率以上」という下限情報
         kmMean(obs) {
@@ -554,8 +563,8 @@ document.addEventListener("DOMContentLoaded", () => {
             let demandDays = 0, errSum = 0, biasSum = 0;
             Object.values(history).forEach(h => {
                 if (!h || typeof h !== 'object' || !h.isLearned) return;
-                if (typeof h.morningStock === 'undefined' || typeof h.available === 'undefined') return; // 3点データなし（旧記録・手動学習）は分類不能として除外
-                const pred = parseFloat(h.pred); const act = parseFloat(h.actual); const avail = parseFloat(h.available);
+                if (typeof h.morningStock === 'undefined' && typeof h.available === 'undefined') return; // 3点データなし（旧記録・手動学習）は分類不能として除外
+                const pred = parseFloat(h.pred); const act = parseFloat(h.actual); const avail = this.effectiveAvailable(h);
                 if (isNaN(pred) || pred <= 0 || isNaN(act) || isNaN(avail)) return;
                 const basePred = pred / currentCoeff; // 補正なしの基準予測
                 if (!(basePred > 0)) return;
@@ -737,8 +746,9 @@ document.addEventListener("DOMContentLoaded", () => {
                         const act = parseFloat(h.actual);
                         if (h.isLearned && !isNaN(act)) label += ` / 実績: ${act}個`;
                         if (typeof h.morningStock !== 'undefined' && h.morningStock !== null && h.morningStock !== "") label += ` / 朝在庫: ${h.morningStock}個`;
+                        if (typeof h.delivered !== 'undefined' && h.delivered !== null && h.delivered !== "") label += ` / 納品: ${h.delivered}個`;
                         if (h.isLearned && !isNaN(act)) {
-                            const avail = parseFloat(h.available);
+                            const avail = KmStats.effectiveAvailable(h);
                             if (!isNaN(avail)) label += (act < avail) ? ' [需要律速]' : ' [在庫律速]';
                             else label += ' [分類不能]';
                         }
@@ -786,14 +796,17 @@ document.addEventListener("DOMContentLoaded", () => {
             const store = State.data.currentStore; const cat = State.data.currentCategory;
             const select = document.getElementById('learnDateSelect');
             const pInput = document.getElementById('fbPredicted'); const aInput = document.getElementById('fbActual');
+            const dInput = document.getElementById('fbDelivered');
             if(!store || !cat || !select) return;
-            
+
             if(select.value === 'manual') {
                 pInput.readOnly = false; pInput.value = ""; aInput.value = "";
+                if (dInput) dInput.value = "";
             } else {
                 const h = State.data.stores[store].categories[cat].history[select.value];
                 pInput.readOnly = true; pInput.value = h.pred || h;
                 aInput.value = h.isLearned ? h.actual : "";
+                if (dInput) dInput.value = (h && typeof h === 'object' && typeof h.delivered !== 'undefined' && h.delivered !== null) ? h.delivered : "";
             }
         },
 
@@ -1213,7 +1226,7 @@ document.addEventListener("DOMContentLoaded", () => {
             if (targetDateStr !== 'manual' && actStr === "") {
                  const histItem = State.data.stores[store].categories[cat].history[targetDateStr];
                  if (histItem?.isLearned && confirm("学習を解除しますか？")) {
-                     histItem.isLearned = false; histItem.actual = "";
+                     histItem.isLearned = false; histItem.actual = ""; delete histItem.delivered;
                      this.recalcCoeff(store, cat); State.save();
                      document.getElementById('currentLearnedCoeffText').innerText = State.data.stores[store].categories[cat].learnedCoeff.toFixed(2);
                      this.calculate(false, false); ChartModule.render(State.data.stores[store].categories[cat].history || {});
@@ -1228,7 +1241,15 @@ document.addEventListener("DOMContentLoaded", () => {
 
             if (targetDateStr !== 'manual') {
                 const histItem = State.data.stores[store].categories[cat].history[targetDateStr];
-                if (typeof histItem === 'object') { histItem.isLearned = true; histItem.actual = act; }
+                if (typeof histItem === 'object') {
+                    histItem.isLearned = true; histItem.actual = act;
+                    // 【納品数対応 2026-12-06】実際の納品数が入力されていれば記録し、分類は「朝在庫＋納品数」で行う。
+                    // 空欄なら delivered を消し、従来通り「朝在庫＋提案数」で分類する（発注計算自体は変えない）
+                    const dEl = document.getElementById('fbDelivered');
+                    const dVal = dEl ? parseFloat(dEl.value) : NaN;
+                    if (!isNaN(dVal) && dVal >= 0) histItem.delivered = dVal;
+                    else delete histItem.delivered;
+                }
                 else State.data.stores[store].categories[cat].history[targetDateStr] = { pred: histItem, actual: act, isLearned: true };
                 this.recalcCoeff(store, cat);
             } else {
