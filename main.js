@@ -27,7 +27,7 @@ document.addEventListener("DOMContentLoaded", () => {
         drContainer.innerHTML = '';
         daysArr.forEach((d, i) => {
             let html = `<div class="day-ratio-box ${d==='sat'?'day-sat':(d==='sun'?'day-sun':'')}"><label>${daysLabel[i]}</label><select id="ratio_${d}">`;
-            for(let v=0.5; v<=2.0; v+=0.1) html += `<option value="${v.toFixed(1)}"${v.toFixed(1)==='1.0'?' selected':''}>${v.toFixed(1)}</option>`;
+            for(let v=0.3; v<=2.0; v+=0.1) html += `<option value="${v.toFixed(1)}"${v.toFixed(1)==='1.0'?' selected':''}>${v.toFixed(1)}</option>`;
             html += `</select></div>`;
             drContainer.innerHTML += html;
         });
@@ -338,78 +338,99 @@ document.addEventListener("DOMContentLoaded", () => {
     window.AIStatusDashboard = AIStatusDashboard;
 
     // ==========================================
-    // 【修正箇所】AIによる曜日比率の最適化ロジック (全分類一括更新を追加)
-    // ==========================================
+    // 【第2弾 2-1 実装 2026-12-15】曜日比率のAI最適化
+    // 旧方式（実績の平均の形をそのまま比率にする）は、在庫律速日の頭打ち実績に引きずられ、
+    // 予測の曜日別バイアスを直せなかった（実データで週末過大・火曜過小を確認）。
+    // 新方式：曜日ごとの「実績/予測」中央値（在庫律速日は除外）を形だけ正規化し、
+    // 現在の比率に掛けて修正する。水準は学習係数/KMの担当、形は比率の担当、と分ける。
     const AIOptimizer = {
+        // history と現在の比率から提案比率を計算する純関数。提案が無ければ null
+        computeRatios(history, currentRatios) {
+            const dayKeys = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
+            const today = new Date();
+            const cutoffDate = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 56);
+            const cutoff = cutoffDate.getFullYear() + "-" + String(cutoffDate.getMonth() + 1).padStart(2, '0') + "-" + String(cutoffDate.getDate()).padStart(2, '0');
+            const collect = (since) => {
+                const by = { mon: [], tue: [], wed: [], thu: [], fri: [], sat: [], sun: [] };
+                let n = 0;
+                Object.keys(history || {}).forEach(dStr => {
+                    if (dStr < since) return;
+                    const h = history[dStr];
+                    if (!h || typeof h !== 'object' || !h.isLearned) return;
+                    const pred = parseFloat(h.pred); const act = parseFloat(h.actual);
+                    if (isNaN(pred) || pred <= 0 || isNaN(act)) return;
+                    const ea = KmStats.effectiveAvailable(h);
+                    if (!isNaN(ea) && act >= ea) return; // 在庫律速日は需要を表さないので除外
+                    const parts = dStr.split('-').map(Number);
+                    if (parts.length !== 3 || parts.some(isNaN)) return;
+                    const dayKey = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'][new Date(parts[0], parts[1] - 1, parts[2]).getDay()];
+                    by[dayKey].push(act / pred); n++;
+                });
+                return { by, n };
+            };
+            let { by, n } = collect(cutoff);
+            if (n < 28) { const all = collect('0000-00-00'); by = all.by; n = all.n; }
+            const median = (arr) => {
+                const s = [...arr].sort((a, b) => a - b);
+                const mid = Math.floor(s.length / 2);
+                return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+            };
+            const med = {};
+            dayKeys.forEach(d => { if (by[d].length >= 3) med[d] = median(by[d]); });
+            if (Object.keys(med).length < 4) return null;
+            const rep = Object.values(med).reduce((a, b) => a + b, 0) / Object.keys(med).length;
+            if (!(rep > 0)) return null;
+            const newRatios = {}; let changed = false;
+            dayKeys.forEach(d => {
+                const cur = parseFloat((currentRatios || {})[d]) || 1.0;
+                let next = cur;
+                if (typeof med[d] !== 'undefined') {
+                    const corr = Math.max(0.7, Math.min(1.4, med[d] / rep));
+                    next = Math.max(0.3, Math.min(2.0, Math.round(cur * corr * 10) / 10));
+                }
+                newRatios[d] = next;
+                if (next !== cur) changed = true;
+            });
+            return changed ? newRatios : null;
+        },
+        learnedCount(history) {
+            return Object.values(history || {}).filter(h => h && typeof h === 'object' && h.isLearned).length;
+        },
         checkAndRenderProposal() {
             const store = State.data.currentStore; const cat = State.data.currentCategory;
             const container = document.getElementById('aiProposalContainer');
             if (!container) return;
-
-            if (!store || !cat) {
-                container.style.display = 'none';
-                return;
-            }
-
-            const history = State.data.stores[store]?.categories[cat]?.history || {};
-            let learnedCount = 0; 
-            let dayActuals = {sun:[], mon:[], tue:[], wed:[], thu:[], fri:[], sat:[]};
-
-            Object.keys(history).forEach(dStr => {
-                const h = history[dStr];
-                if (h && h.isLearned && h.actual !== "") {
-                    learnedCount++;
-                    const dObj = new Date(dStr);
-                    const dayKey = ['sun','mon','tue','wed','thu','fri','sat'][dObj.getDay()];
-                    const act = parseFloat(h.actual);
-                    if (!isNaN(act)) dayActuals[dayKey].push(act);
-                }
-            });
-
-            if (learnedCount >= 28) {
-                let totalAct = 0; let totalDays = 0;
-                Object.values(dayActuals).forEach(arr => {
-                    arr.forEach(val => { totalAct += val; totalDays++; });
-                });
-                
-                if (totalDays > 0) {
-                    const overallAvg = totalAct / totalDays;
-                    let newRatios = {}; let hasDataForCalc = false;
-                    
-                    if (overallAvg > 0) {
-                        ['mon','tue','wed','thu','fri','sat','sun'].forEach(d => {
-                            if (dayActuals[d].length > 0) {
-                                const dayAvg = dayActuals[d].reduce((a,b)=>a+b,0) / dayActuals[d].length;
-                                const calcRatio = dayAvg / overallAvg;
-                                newRatios[d] = Math.max(0.5, Math.min(2.0, Math.round(calcRatio * 10) / 10));
-                                hasDataForCalc = true;
-                            }
-                        });
-                    }
-
-                    if (hasDataForCalc) {
-                        window._pendingAiRatios = newRatios;
-                        container.innerHTML = `
-                            <div class="card" style="background: #fff5e6; border: 2px solid var(--seven-red); margin-bottom: 0;">
-                                <div style="font-weight:bold; font-size: 1.1rem; color: var(--seven-red); margin-bottom: 12px;">🧠 AI月間最適化の提案</div>
-                                <div style="font-size: 0.95rem; margin-bottom: 16px;">約1ヶ月の実売データに基づき、曜日ごとの正しいボリューム比率を算出しました。</div>
-                                <div style="display: flex; flex-direction: column; gap: 12px;">
-                                    <button onclick="AIOptimizer.applyProposal()" class="btn btn-primary" style="min-height: 48px; font-size: 1.1rem;">現在の分類だけを更新</button>
-                                    <button onclick="AIOptimizer.applyAllProposals()" class="btn btn-outline" style="min-height: 48px; font-size: 1.1rem; border-color: var(--seven-red); color: var(--seven-red); font-weight: bold;">条件を満たす「全分類」を一括更新</button>
-                                </div>
-                            </div>
-                        `;
-                        container.style.display = 'block';
-                        return;
-                    }
-                }
-            }
-            container.style.display = 'none';
+            if (!store || !cat) { container.style.display = 'none'; return; }
+            const catData = State.data.stores[store]?.categories[cat];
+            const history = catData?.history || {};
+            if (this.learnedCount(history) < 28) { container.style.display = 'none'; return; }
+            const newRatios = this.computeRatios(history, catData.ratios);
+            if (!newRatios) { container.style.display = 'none'; return; }
+            window._pendingAiRatios = newRatios;
+            const labels = { mon: '月', tue: '火', wed: '水', thu: '木', fri: '金', sat: '土', sun: '日' };
+            const cells = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].map(d => {
+                const cur = parseFloat((catData.ratios || {})[d]) || 1.0;
+                const next = newRatios[d];
+                const style = next !== cur ? 'font-weight:900; color:var(--seven-red);' : 'color:#888;';
+                return `<div style="text-align:center; ${style}">${labels[d]}<br>${cur.toFixed(1)}${next !== cur ? '→' + next.toFixed(1) : ''}</div>`;
+            }).join('');
+            container.innerHTML = `
+                <div class="card" style="background: #fff5e6; border: 2px solid var(--seven-red); margin-bottom: 0;">
+                    <div style="font-weight:bold; font-size: 1.1rem; color: var(--seven-red); margin-bottom: 12px;">🧠 AI曜日比率の最適化提案</div>
+                    <div style="font-size: 0.95rem; margin-bottom: 12px;">直近8週間の「実績÷予測」の曜日別中央値から、予測の曜日の偏りを直す比率を算出しました（在庫で止まった日は除いています）。</div>
+                    <div style="display:flex; justify-content:space-between; gap:4px; margin-bottom:16px; font-size:0.95rem;">${cells}</div>
+                    <div style="display: flex; flex-direction: column; gap: 12px;">
+                        <button onclick="AIOptimizer.applyProposal()" class="btn btn-primary" style="min-height: 48px; font-size: 1.1rem;">現在の分類だけを更新</button>
+                        <button onclick="AIOptimizer.applyAllProposals()" class="btn btn-outline" style="min-height: 48px; font-size: 1.1rem; border-color: var(--seven-red); color: var(--seven-red); font-weight: bold;">条件を満たす「全分類」を一括更新</button>
+                    </div>
+                </div>
+            `;
+            container.style.display = 'block';
         },
         applyProposal() {
             if (!window._pendingAiRatios) return;
             const r = window._pendingAiRatios;
-            ['mon','tue','wed','thu','fri','sat','sun'].forEach(d => {
+            ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'].forEach(d => {
                 const el = document.getElementById('ratio_' + d);
                 if (el && r[d]) el.value = r[d].toFixed(1);
             });
@@ -420,63 +441,20 @@ document.addEventListener("DOMContentLoaded", () => {
         applyAllProposals() {
             const store = State.data.currentStore;
             if (!store || !State.data.stores[store]) return;
-            
             let updatedCats = [];
-            const cats = Object.keys(State.data.stores[store].categories);
-            
-            cats.forEach(c => {
-                const history = State.data.stores[store].categories[c].history || {};
-                let learnedCount = 0; 
-                let dayActuals = {sun:[], mon:[], tue:[], wed:[], thu:[], fri:[], sat:[]};
-
-                Object.keys(history).forEach(dStr => {
-                    const h = history[dStr];
-                    if (h && h.isLearned && h.actual !== "") {
-                        learnedCount++;
-                        const dObj = new Date(dStr);
-                        const dayKey = ['sun','mon','tue','wed','thu','fri','sat'][dObj.getDay()];
-                        const act = parseFloat(h.actual);
-                        if (!isNaN(act)) dayActuals[dayKey].push(act);
-                    }
-                });
-
-                if (learnedCount >= 28) {
-                    let totalAct = 0; let totalDays = 0;
-                    Object.values(dayActuals).forEach(arr => {
-                        arr.forEach(val => { totalAct += val; totalDays++; });
-                    });
-                    
-                    if (totalDays > 0) {
-                        const overallAvg = totalAct / totalDays;
-                        if (overallAvg > 0) {
-                            let newRatios = {};
-                            ['mon','tue','wed','thu','fri','sat','sun'].forEach(d => {
-                                if (dayActuals[d].length > 0) {
-                                    const dayAvg = dayActuals[d].reduce((a,b)=>a+b,0) / dayActuals[d].length;
-                                    const calcRatio = dayAvg / overallAvg;
-                                    newRatios[d] = Math.max(0.5, Math.min(2.0, Math.round(calcRatio * 10) / 10));
-                                }
-                            });
-                            
-                            // データがない場合は初期化
-                            if (!State.data.stores[store].categories[c].ratios) {
-                                State.data.stores[store].categories[c].ratios = {mon:"1.0", tue:"1.0", wed:"1.0", thu:"1.0", fri:"1.0", sat:"1.0", sun:"1.0"};
-                            }
-                            
-                            // 比率を上書き保存
-                            Object.keys(newRatios).forEach(d => {
-                                State.data.stores[store].categories[c].ratios[d] = newRatios[d].toFixed(1);
-                            });
-                            
-                            updatedCats.push(c);
-                        }
-                    }
-                }
+            Object.keys(State.data.stores[store].categories).forEach(c => {
+                const catData = State.data.stores[store].categories[c];
+                const history = catData.history || {};
+                if (this.learnedCount(history) < 28) return;
+                const newRatios = this.computeRatios(history, catData.ratios);
+                if (!newRatios) return;
+                if (!catData.ratios) catData.ratios = { mon: "1.0", tue: "1.0", wed: "1.0", thu: "1.0", fri: "1.0", sat: "1.0", sun: "1.0" };
+                Object.keys(newRatios).forEach(d => { catData.ratios[d] = newRatios[d].toFixed(1); });
+                updatedCats.push(c);
             });
-
             if (updatedCats.length > 0) {
                 State.save();
-                UI.restoreCategoryInputs(); // 現在の画面に反映
+                UI.restoreCategoryInputs();
                 Logic.calculate(false, false);
                 alert(`以下の分類の曜日比率をAIで一括最適化しました！\n\n${updatedCats.join(", ")}`);
                 document.getElementById('aiProposalContainer').style.display = 'none';
