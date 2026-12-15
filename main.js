@@ -150,6 +150,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 avgWaste: document.getElementById('avgWaste').value,
                 avgShortageRate: document.getElementById('avgShortageRate').value,
                 minDisplayQty: document.getElementById('minDisplayQty').value,
+                displayPriority: !!(document.getElementById('displayPriority') && document.getElementById('displayPriority').checked),
                 categoryCoeff: document.getElementById('categoryCoeff').value,
                 learnedCoeff: existingLearned, 
                 history: existingHistory,
@@ -163,7 +164,7 @@ document.addEventListener("DOMContentLoaded", () => {
             this.save();
         },
         // 【フェーズ0】朝在庫（現在庫入力値）と販売可能数（朝在庫＋発注数）も同じレコードに記録する。記録のみで発注量は変えない
-        saveHistory(targetDateStr, predQty, morningStock, orderQty) {
+        saveHistory(targetDateStr, predQty, morningStock, orderQty, stockCap) {
             if(!targetDateStr || isNaN(predQty)) return;
             const store = this.data.currentStore; const cat = this.data.currentCategory;
             if (!store || !cat) return;
@@ -182,7 +183,15 @@ document.addEventListener("DOMContentLoaded", () => {
             const ms = parseInt(morningStock); const oq = parseInt(orderQty);
             if (!isNaN(ms) && !isNaN(oq)) {
                 record.morningStock = ms;
-                record.available = ms + oq;
+                // 【B仕様 2026-12-16】鮮度24H以下は朝在庫の差引上限（予測の2割、陳列重視は0）を記録し、
+                // 販売可能数も上限適用後の値で揃える。旧レコード（stockCapなし）は従来どおり全額
+                const cap = parseFloat(stockCap);
+                if (!isNaN(cap) && isFinite(cap)) {
+                    record.stockCap = Math.round(cap * 10) / 10;
+                    record.available = Math.min(ms, cap) + oq;
+                } else {
+                    record.available = ms + oq;
+                }
             }
             this.data.stores[store].categories[cat].history[targetDateStr] = record;
             this.save();
@@ -505,7 +514,10 @@ document.addEventListener("DOMContentLoaded", () => {
         effectiveAvailable(h) {
             const ms = parseFloat(h.morningStock);
             const dl = parseFloat(h.delivered);
-            if (!isNaN(ms) && !isNaN(dl)) return ms + dl;
+            // 【B仕様 2026-12-16】差引上限が記録されていれば、朝在庫は上限までしか対象日に効かないものとして数える
+            const cap = parseFloat(h.stockCap);
+            const effStock = isNaN(cap) ? ms : Math.min(ms, cap);
+            if (!isNaN(ms) && !isNaN(dl)) return effStock + dl;
             const av = parseFloat(h.available);
             return isNaN(av) ? NaN : av;
         },
@@ -616,6 +628,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     if(el.type === 'number') el.addEventListener('focus', function() { this.select(); });
                 }
             });
+
+            const dpEl = document.getElementById('displayPriority');
+            if (dpEl) dpEl.addEventListener('change', () => { State.updateInputData(); Logic.calculate(false, false); });
 
             ['mon','tue','wed','thu','fri','sat','sun'].forEach(d => {
                 const el = document.getElementById('ratio_' + d);
@@ -848,6 +863,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 if(document.getElementById(id)) document.getElementById(id).value = data[id] || "";
             });
             
+            if (document.getElementById('displayPriority')) document.getElementById('displayPriority').checked = !!data.displayPriority;
             if (document.getElementById('categoryCoeff')) document.getElementById('categoryCoeff').value = parseFloat(data.categoryCoeff).toFixed(1) || "1.0";
             if (document.getElementById('currentLearnedCoeffText')) document.getElementById('currentLearnedCoeffText').innerText = parseFloat(data.learnedCoeff).toFixed(2);
 
@@ -1307,8 +1323,15 @@ document.addEventListener("DOMContentLoaded", () => {
             const safetyStock = safetyFactor * stdDev * Math.sqrt(1 + extraDays);
             const appliedBuffer = Math.max(minQty, (finalDemandRaw * extraDays) + safetyStock);
             
-            let rawOrder = Math.max(0, Math.ceil((finalDemandRaw + appliedBuffer) - currentStock));
-            let finalOrder = Math.max(0, Math.ceil(rawOrder - (waste * Math.max(0.2, 1 - (diffShort/10)))));
+            // 【B仕様 2026-12-16】鮮度24H以下は朝在庫が対象日（翌日以降）にほぼ残らないため、
+            // 差引に上限（予測の2割）を付けて提案数が朝在庫の振れに引っ張られないようにする。
+            // 陳列重視の分類は差し引かず廃棄控除もしない（売り場を埋めることを優先、廃棄は許容）。
+            // 鮮度24H超は在庫が対象日に効くため従来どおり1:1で差し引く
+            const displayPriority = fHours <= 24 && !!(document.getElementById('displayPriority') && document.getElementById('displayPriority').checked);
+            const stockCap = fHours <= 24 ? (displayPriority ? 0 : finalDemandRaw * 0.2) : Infinity;
+            const stockDeduction = Math.min(currentStock, stockCap);
+            let rawOrder = Math.max(0, Math.ceil((finalDemandRaw + appliedBuffer) - stockDeduction));
+            let finalOrder = displayPriority ? rawOrder : Math.max(0, Math.ceil(rawOrder - (waste * Math.max(0.2, 1 - (diffShort/10)))));
             
             if (fHours > 24) {
                 let limit = Math.max(0, Math.floor((finalDemandRaw * (fHours/24)) - currentStock));
@@ -1316,7 +1339,7 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
             if(!silent) this.renderUI(cat, finalDemandRaw, finalOrder, dayR, weathR, tInfo, evInfo, trendInfo, learnedCount, learnR);
-            if(saveHist) State.saveHistory(dateStr, Math.ceil(finalDemandRaw), currentStock, finalOrder);
+            if(saveHist) State.saveHistory(dateStr, Math.ceil(finalDemandRaw), currentStock, finalOrder, stockCap);
             return { cat: cat, pred: Math.ceil(finalDemandRaw), order: finalOrder };
         },
 
