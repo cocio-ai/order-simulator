@@ -1487,8 +1487,54 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // 【試作】共有リンク：データを圧縮してURLに埋め込む。開くだけで復元確認が出る
     const ShareLink = {
+        // 履歴を列形式に詰め替えてコードを短くする（全履歴でも約6千文字）
+        pack(data) {
+            const copy = JSON.parse(JSON.stringify(data));
+            Object.values(copy.stores || {}).forEach(st => {
+                Object.values(st.categories || {}).forEach(c => {
+                    const h = c.history;
+                    if (!h || typeof h !== 'object' || Array.isArray(h)) return;
+                    const dates = Object.keys(h).sort();
+                    const col = (f) => dates.map(k => (f in h[k]) ? h[k][f] : null);
+                    const packed = {
+                        d: dates,
+                        p: col('pred'),
+                        a: col('actual'),
+                        l: dates.map(k => h[k].isLearned ? 1 : 0)
+                    };
+                    const m = col('morningStock'), v = col('available'), e = col('delivered');
+                    if (m.some(x => x !== null)) packed.m = m;
+                    if (v.some(x => x !== null)) packed.v = v;
+                    if (e.some(x => x !== null)) packed.e = e;
+                    c.history = packed;
+                });
+            });
+            return { v: 2, d: copy };
+        },
+        unpack(wrapped) {
+            const data = wrapped.d;
+            Object.values(data.stores || {}).forEach(st => {
+                Object.values(st.categories || {}).forEach(c => {
+                    const h = c.history;
+                    if (!h || !Array.isArray(h.d)) return;
+                    const restored = {};
+                    h.d.forEach((dateStr, i) => {
+                        const prev = new Date(dateStr + 'T00:00:00');
+                        prev.setDate(prev.getDate() - 1);
+                        const od = prev.getFullYear() + '-' + String(prev.getMonth()+1).padStart(2,'0') + '-' + String(prev.getDate()).padStart(2,'0');
+                        const rec = { pred: h.p[i], orderDate: od, isLearned: !!h.l[i], actual: h.a[i] };
+                        if (h.m && h.m[i] !== null) rec.morningStock = h.m[i];
+                        if (h.v && h.v[i] !== null) rec.available = h.v[i];
+                        if (h.e && h.e[i] !== null) rec.delivered = h.e[i];
+                        restored[dateStr] = rec;
+                    });
+                    c.history = restored;
+                });
+            });
+            return data;
+        },
         async encode(data) {
-            const json = JSON.stringify(data);
+            const json = JSON.stringify(this.pack(data));
             const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'));
             const buf = new Uint8Array(await new Response(stream).arrayBuffer());
             let bin = '';
@@ -1504,10 +1550,27 @@ document.addEventListener("DOMContentLoaded", () => {
             for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
             const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
             const text = await new Response(stream).text();
-            return JSON.parse(text);
+            const parsed = JSON.parse(text);
+            return (parsed && parsed.v === 2) ? this.unpack(parsed) : parsed;
+        },
+        trimHistory(data, days) {
+            const copy = JSON.parse(JSON.stringify(data));
+            Object.values(copy.stores || {}).forEach(st => {
+                Object.values(st.categories || {}).forEach(c => {
+                    if (c.history && typeof c.history === 'object' && !Array.isArray(c.history)) {
+                        const keys = Object.keys(c.history).sort().slice(-days);
+                        const trimmed = {};
+                        keys.forEach(k => trimmed[k] = c.history[k]);
+                        c.history = trimmed;
+                    }
+                });
+            });
+            return copy;
         },
         async buildUrl() {
-            const code = await this.encode(State.data);
+            let code = await this.encode(State.data);
+            if (code.length > 9500) code = await this.encode(this.trimHistory(State.data, 56));
+            if (code.length > 9500) code = await this.encode(this.trimHistory(State.data, 28));
             return location.origin + location.pathname + '#d=' + code;
         },
         async copy() {
