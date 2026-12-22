@@ -667,6 +667,8 @@ document.addEventListener("DOMContentLoaded", () => {
             document.getElementById('learnDateSelect').addEventListener('change', () => this.onChangeLearnDate());
             document.getElementById('btn-export').addEventListener('click', () => this.exportBackup());
             document.getElementById('btn-import').addEventListener('click', () => this.importBackup());
+            const copyLinkBtn = document.getElementById('btn-copy-link');
+            if (copyLinkBtn) copyLinkBtn.addEventListener('click', () => window.ShareLink && window.ShareLink.copy());
 
             // 【第2弾 1-6】ファイル保存・ファイル復元のボタン
             const exportFileBtn = document.getElementById('btn-export-file');
@@ -1415,8 +1417,16 @@ document.addEventListener("DOMContentLoaded", () => {
                     const file = new File([blob], `発注目安.png`, { type: "image/png" });
                     
                     try {
+                        let shareText = undefined;
+                        const chk = document.getElementById('chk-share-link');
+                        if (chk && chk.checked && window.ShareLink) {
+                            try {
+                                const url = await window.ShareLink.buildUrl();
+                                shareText = '発注目安とデータ共有リンクです。リンクを開くとデータを取り込めます。\n' + url;
+                            } catch(e) { shareText = undefined; }
+                        }
                         if (navigator.canShare && navigator.canShare({ files: [file] })) {
-                            await navigator.share({ files: [file] });
+                            await navigator.share(shareText ? { files: [file], text: shareText } : { files: [file] });
                         } else {
                             throw new Error("Share API is restricted");
                         }
@@ -1475,7 +1485,56 @@ document.addEventListener("DOMContentLoaded", () => {
         }
     };
 
+    // 【試作】共有リンク：データを圧縮してURLに埋め込む。開くだけで復元確認が出る
+    const ShareLink = {
+        async encode(data) {
+            const json = JSON.stringify(data);
+            const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'));
+            const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+            let bin = '';
+            for (let i = 0; i < buf.length; i += 0x8000) {
+                bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
+            }
+            return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        },
+        async decode(code) {
+            const b64 = code.replace(/-/g, '+').replace(/_/g, '/');
+            const bin = atob(b64);
+            const buf = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+            const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+            const text = await new Response(stream).text();
+            return JSON.parse(text);
+        },
+        async buildUrl() {
+            const code = await this.encode(State.data);
+            return location.origin + location.pathname + '#d=' + code;
+        },
+        async copy() {
+            try {
+                const url = await this.buildUrl();
+                await navigator.clipboard.writeText(url);
+                alert(`共有リンクをコピーしました（${url.length.toLocaleString()}文字）\nLINEなどに貼って送ってください。開いた人はデータを取り込めます。`);
+            } catch(e) {
+                alert("共有リンクの作成に失敗しました。");
+            }
+        },
+        async importFromHash() {
+            if (!location.hash.startsWith('#d=')) return;
+            const code = location.hash.slice(3);
+            history.replaceState(null, '', location.pathname + location.search);
+            try {
+                const parsed = await this.decode(code);
+                UI.applyImportedData(parsed);
+            } catch(e) {
+                alert("共有リンクのデータを読み取れませんでした。リンクが途中で切れている可能性があります。");
+            }
+        }
+    };
+    window.ShareLink = ShareLink;
+
     State.load(); UI.init();
+    ShareLink.importFromHash();
 
     if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(()=>{}));
