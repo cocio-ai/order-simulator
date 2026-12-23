@@ -1417,16 +1417,15 @@ document.addEventListener("DOMContentLoaded", () => {
                     const file = new File([blob], `発注目安.png`, { type: "image/png" });
                     
                     try {
-                        let shareText = undefined;
+                        const shareFiles = [file];
                         const chk = document.getElementById('chk-share-link');
-                        if (chk && chk.checked && window.ShareLink) {
-                            try {
-                                const url = await window.ShareLink.buildUrl();
-                                shareText = '発注目安とデータ共有リンクです。リンクを開くとデータを取り込めます。\n' + url;
-                            } catch(e) { shareText = undefined; }
+                        if (chk && chk.checked) {
+                            const now = new Date();
+                            const ymd = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}`;
+                            shareFiles.push(new File([JSON.stringify(State.data)], `発注データ-${ymd}.json`, { type: 'application/json' }));
                         }
-                        if (navigator.canShare && navigator.canShare({ files: [file] })) {
-                            await navigator.share(shareText ? { files: [file], text: shareText } : { files: [file] });
+                        if (navigator.canShare && navigator.canShare({ files: shareFiles })) {
+                            await navigator.share({ files: shareFiles });
                         } else {
                             throw new Error("Share API is restricted");
                         }
