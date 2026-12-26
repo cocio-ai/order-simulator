@@ -370,7 +370,7 @@
                 <button class="btn btn-outline" id="btn-share-image" style="margin-bottom:12px;">画像を保存・共有する</button>
                 <label style="display:flex; align-items:center; gap:10px; font-size:1.05rem; font-weight:700; margin-bottom:32px; cursor:pointer;">
                     <input type="checkbox" id="chk-share-link" checked style="width:28px; height:28px; min-height:28px; padding:0; appearance:auto; -webkit-appearance:auto; accent-color:var(--seven-blue); flex:0 0 auto;">
-                    バックアップファイルも一緒に送る（スタッフ共有用）
+                    データコードも一緒に送る（コピペで復元）
                 </label>
                 <div id="allResultsContainer" style="background:#ffffff; padding:20px; border-radius:12px; border:1px solid var(--border);"></div>
             </div>
@@ -391,8 +391,16 @@
                 </div>
                 <input type="file" id="backupFileInput" accept=".json,application/json" style="display:none;">
                 <div style="margin-top:12px;">
-                    <button class="btn btn-outline" id="btn-copy-link">共有リンクをコピー</button>
+                    <button class="btn btn-outline" id="btn-copy-link">共有コードをコピー</button>
                 </div>
+            </div>
+            <div class="card">
+                <div style="font-size: 1.3rem; font-weight: 900; margin-bottom: 16px;">☁️ クラウド同期</div>
+                <div class="form-group"><label>同期サーバーURL</label><input type="text" id="syncUrl" placeholder="https://xxxx.workers.dev"></div>
+                <div class="form-group"><label>合言葉</label><input type="text" id="syncPass" placeholder="スタッフ共通の合言葉"></div>
+                <div class="form-group"><label>あなたの名前（更新者表示用）</label><input type="text" id="syncName" placeholder="例：オーナー"></div>
+                <button class="btn btn-success" id="btn-sync-save">設定を保存して同期</button>
+                <div id="syncStatus" style="margin-top:12px; font-weight:700; color:var(--text-sub);">未設定です</div>
             </div>
             <div class="card">
                 <button class="btn btn-outline" id="btn-force-update">アプリを最新版に更新</button>
