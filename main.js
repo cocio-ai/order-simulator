@@ -123,6 +123,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 localStorage.setItem('oms_unified_state_v2', JSON.stringify(this.data));
                 UI.hideSaveError();
                 UI.showSaveIndicator();
+                if (window.CloudSync) window.CloudSync.schedulePush();
             } catch(e) {
                 console.error("Save Error", e);
                 UI.showSaveError();
@@ -668,7 +669,7 @@ document.addEventListener("DOMContentLoaded", () => {
             document.getElementById('btn-export').addEventListener('click', () => this.exportBackup());
             document.getElementById('btn-import').addEventListener('click', () => this.importBackup());
             const copyLinkBtn = document.getElementById('btn-copy-link');
-            if (copyLinkBtn) copyLinkBtn.addEventListener('click', () => window.ShareLink && window.ShareLink.copy());
+            if (copyLinkBtn) copyLinkBtn.addEventListener('click', () => window.ShareLink && window.ShareLink.copyCode());
 
             // 【第2弾 1-6】ファイル保存・ファイル復元のボタン
             const exportFileBtn = document.getElementById('btn-export-file');
@@ -902,7 +903,14 @@ document.addEventListener("DOMContentLoaded", () => {
             const el = document.getElementById('saveErrorBanner');
             if (el) el.style.display = 'none';
         },
-        exportBackup() { document.getElementById('backupCode').value = btoa(unescape(encodeURIComponent(JSON.stringify(State.data)))); alert("コードを作成しました！"); },
+        async exportBackup() {
+            try {
+                const code = await window.ShareLink.encode(State.data);
+                document.getElementById('backupCode').value = code;
+                try { await navigator.clipboard.writeText(code); alert(`コードを作成してコピーしました！（${code.length}文字）`); }
+                catch(e) { alert(`コードを作成しました！（${code.length}文字）欄を長押ししてコピーしてください。`); }
+            } catch(e) { alert("コードを作成できませんでした。"); }
+        },
         // 【第2弾 1-6】バックアップを .json ファイルとして保存する
         exportBackupFile() {
             const blob = new Blob([JSON.stringify(State.data)], { type: 'application/json' });
@@ -915,11 +923,14 @@ document.addEventListener("DOMContentLoaded", () => {
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             alert("バックアップファイルを保存しました！");
         },
-        importBackup() {
+        async importBackup() {
+            const raw = document.getElementById('backupCode').value.trim();
             let parsed;
-            try {
-                parsed = JSON.parse(decodeURIComponent(escape(atob(document.getElementById('backupCode').value.trim()))));
-            } catch(e) { alert("コードが正しくありません。"); return; }
+            try { parsed = await window.ShareLink.decode(raw); }
+            catch(e1) {
+                try { parsed = JSON.parse(decodeURIComponent(escape(atob(raw)))); }
+                catch(e2) { alert("コードが正しくありません。全文コピーできているか確認してください。"); return; }
+            }
             this.applyImportedData(parsed);
         },
         // 【第2弾 1-6】ファイルから読み込んで復元する
@@ -1417,15 +1428,16 @@ document.addEventListener("DOMContentLoaded", () => {
                     const file = new File([blob], `発注目安.png`, { type: "image/png" });
                     
                     try {
-                        const shareFiles = [file];
+                        let shareText = undefined;
                         const chk = document.getElementById('chk-share-link');
-                        if (chk && chk.checked) {
-                            const now = new Date();
-                            const ymd = `${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}`;
-                            shareFiles.push(new File([JSON.stringify(State.data)], `発注データ-${ymd}.json`, { type: 'application/json' }));
+                        if (chk && chk.checked && window.ShareLink) {
+                            try {
+                                const code = await window.ShareLink.encode(State.data);
+                                shareText = '発注目安です。データは下のコードをコピーして、発注シミュレーター設定タブの復元欄に貼り付けて「データを復元」を押してください。\n' + code;
+                            } catch(e) { shareText = undefined; }
                         }
-                        if (navigator.canShare && navigator.canShare({ files: shareFiles })) {
-                            await navigator.share({ files: shareFiles });
+                        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+                            await navigator.share(shareText ? { files: [file], text: shareText } : { files: [file] });
                         } else {
                             throw new Error("Share API is restricted");
                         }
@@ -1485,6 +1497,127 @@ document.addEventListener("DOMContentLoaded", () => {
     };
 
     // 【試作】共有リンク：データを圧縮してURLに埋め込む。開くだけで復元確認が出る
+
+    // ===== クラウド同期（Cloudflare Workers + KV）=====
+    const CloudSync = {
+        settingsKey: 'oms_sync_settings',
+        metaKey: 'oms_sync_meta',
+        timer: null,
+        lastPushedJson: '',
+        applyingRemote: false,
+        settings() {
+            try { return JSON.parse(localStorage.getItem(this.settingsKey)) || {}; }
+            catch(e) { return {}; }
+        },
+        configured() {
+            const st = this.settings();
+            return !!(st.url && st.pass);
+        },
+        meta() {
+            try { return JSON.parse(localStorage.getItem(this.metaKey)) || {}; }
+            catch(e) { return {}; }
+        },
+        setMeta(m) { localStorage.setItem(this.metaKey, JSON.stringify(m)); },
+        setStatus(msg) {
+            const el = document.getElementById('syncStatus');
+            if (el) el.textContent = msg;
+        },
+        fmtTime(ts) {
+            const d = new Date(ts);
+            return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+        },
+        async request(method, body) {
+            const st = this.settings();
+            const res = await fetch(st.url, {
+                method,
+                headers: { 'Content-Type': 'application/json', 'X-Passphrase': st.pass },
+                body: body ? JSON.stringify(body) : undefined
+            });
+            return res;
+        },
+        schedulePush() {
+            if (!this.configured() || this.applyingRemote) return;
+            clearTimeout(this.timer);
+            this.timer = setTimeout(() => this.push(), 3000);
+        },
+        async push() {
+            if (!this.configured()) return;
+            const json = JSON.stringify(State.data);
+            if (json === this.lastPushedJson) return;
+            const st = this.settings();
+            const payload = { data: State.data, updatedAt: Date.now(), updatedBy: st.name || '名無し' };
+            try {
+                const res = await this.request('PUT', payload);
+                if (res.status === 409) {
+                    const remote = await res.json();
+                    this.applyRemote(remote);
+                    this.setStatus(`他の端末の更新（${remote.updatedBy}・${this.fmtTime(remote.updatedAt)}）を取り込みました`);
+                    return;
+                }
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                this.lastPushedJson = json;
+                this.setMeta({ updatedAt: payload.updatedAt });
+                this.setStatus(`同期済み（${this.fmtTime(payload.updatedAt)}に送信）`);
+            } catch(e) {
+                this.setStatus('同期に失敗しました。通信環境を確認してください（データは端末内に保存されています）');
+            }
+        },
+        applyRemote(remote) {
+            this.applyingRemote = true;
+            State.data = remote.data;
+            try { localStorage.setItem('oms_unified_state_v2', JSON.stringify(State.data)); } catch(e) {}
+            this.lastPushedJson = JSON.stringify(State.data);
+            this.setMeta({ updatedAt: remote.updatedAt });
+            UI.init();
+            this.applyingRemote = false;
+        },
+        async pull() {
+            if (!this.configured()) { this.setStatus('未設定です'); return; }
+            try {
+                const res = await this.request('GET');
+                if (res.status === 404) {
+                    this.setStatus('サーバーにまだデータがありません。この端末のデータを送信します');
+                    this.lastPushedJson = '';
+                    await this.push();
+                    return;
+                }
+                if (res.status === 401) { this.setStatus('合言葉が違います'); return; }
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const remote = await res.json();
+                const localUpdated = this.meta().updatedAt || 0;
+                if (remote.updatedAt > localUpdated) {
+                    this.applyRemote(remote);
+                    this.setStatus(`最新データを取り込みました（${remote.updatedBy}・${this.fmtTime(remote.updatedAt)}更新）`);
+                } else {
+                    this.setStatus(`同期済み（最新：${remote.updatedBy}・${this.fmtTime(remote.updatedAt)}更新）`);
+                    this.lastPushedJson = JSON.stringify(State.data);
+                }
+            } catch(e) {
+                this.setStatus('サーバーに接続できません（端末内データで動作中）');
+            }
+        },
+        init() {
+            const st = this.settings();
+            const urlEl = document.getElementById('syncUrl');
+            const passEl = document.getElementById('syncPass');
+            const nameEl = document.getElementById('syncName');
+            if (urlEl) urlEl.value = st.url || '';
+            if (passEl) passEl.value = st.pass || '';
+            if (nameEl) nameEl.value = st.name || '';
+            const btn = document.getElementById('btn-sync-save');
+            if (btn) btn.addEventListener('click', async () => {
+                localStorage.setItem(this.settingsKey, JSON.stringify({
+                    url: urlEl.value.trim(), pass: passEl.value, name: nameEl.value.trim()
+                }));
+                this.lastPushedJson = '';
+                await this.pull();
+            });
+            if (this.configured()) this.pull();
+            else this.setStatus('未設定です');
+        }
+    };
+    window.CloudSync = CloudSync;
+
     const ShareLink = {
         // 履歴を列形式に詰め替えてコードを短くする（全履歴でも約6千文字）
         pack(data) {
@@ -1572,13 +1705,14 @@ document.addEventListener("DOMContentLoaded", () => {
             if (code.length > 9500) code = await this.encode(this.trimHistory(State.data, 28));
             return location.origin + location.pathname + '#d=' + code;
         },
-        async copy() {
+        async copyCode() {
             try {
-                const url = await this.buildUrl();
-                await navigator.clipboard.writeText(url);
-                alert(`共有リンクをコピーしました（${url.length.toLocaleString()}文字）\nLINEなどに貼って送ってください。開いた人はデータを取り込めます。`);
+                const code = await this.encode(State.data);
+                await navigator.clipboard.writeText(code);
+                alert(`共有コードをコピーしました（${code.length.toLocaleString()}文字）
+LINEなどに貼って送ってください。受け取った人は設定タブの復元欄に貼り付けます。`);
             } catch(e) {
-                alert("共有リンクの作成に失敗しました。");
+                alert("共有コードの作成に失敗しました。");
             }
         },
         async importFromHash() {
@@ -1596,6 +1730,7 @@ document.addEventListener("DOMContentLoaded", () => {
     window.ShareLink = ShareLink;
 
     State.load(); UI.init();
+    CloudSync.init();
     ShareLink.importFromHash();
 
     if ('serviceWorker' in navigator) {
