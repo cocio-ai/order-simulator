@@ -580,17 +580,21 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const UI = {
         init() {
-            initializeDateAndTime(); this.renderStoreDatalist();
+            if (!this._listenersBound) { this.setupEventListeners(); this._listenersBound = true; }
+            const safe = (fn) => { try { fn(); } catch(e) { console.error(e); } };
+            safe(() => initializeDateAndTime());
+            safe(() => this.renderStoreDatalist());
             if (State.data.currentCategory) {
-                document.getElementById('categoryName').value = State.data.currentCategory;
-                document.getElementById('learnCategorySelect').value = State.data.currentCategory;
-                this.updateFreshnessDisplay(State.data.currentCategory);
-                this.restoreCategoryInputs(); 
+                safe(() => {
+                    document.getElementById('categoryName').value = State.data.currentCategory;
+                    document.getElementById('learnCategorySelect').value = State.data.currentCategory;
+                    this.updateFreshnessDisplay(State.data.currentCategory);
+                    this.restoreCategoryInputs();
+                });
             }
-            Weather.restoreStoreWeather();
-            Events.renderList();
-            this.setupEventListeners();
-            AIStatusDashboard.render(); AIOptimizer.checkAndRenderProposal();
+            safe(() => Weather.restoreStoreWeather());
+            safe(() => Events.renderList());
+            safe(() => { AIStatusDashboard.render(); AIOptimizer.checkAndRenderProposal(); });
         },
 
         setupEventListeners() {
