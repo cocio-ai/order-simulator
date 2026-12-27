@@ -399,6 +399,75 @@
                 <div class="form-group"><label>あなたの名前（更新者表示用）</label><input type="text" id="syncName" placeholder="例：オーナー"></div>
                 <button class="btn btn-success" id="btn-sync-save">設定を保存して同期</button>
                 <div id="syncStatus" style="margin-top:12px; font-weight:700; color:var(--text-sub);">未設定です</div>
+                <details style="margin-top:16px; border-top:1px solid #ddd; padding-top:12px;">
+                    <summary style="font-weight:900; cursor:pointer;">他の店舗向け：同期サーバーの作り方（タップで開く）</summary>
+                    <div style="margin-top:12px; line-height:1.8; font-size:0.95rem;">
+                        <p>クラウド同期は店舗ごとに専用サーバーが必要です。無料で作れます。所要時間は約15分です。</p>
+                        <p><b>1. Cloudflareの無料アカウントを作る</b><br>
+                        dash.cloudflare.com/sign-up でメールアドレスとパスワードを登録。プランはFree、クレジットカード不要。確認メールのリンクも押しておく。</p>
+                        <p><b>2. データの置き場所（KV）を作る</b><br>
+                        左メニュー「Storage &amp; databases」→「Workers KV」→「Create a KV namespace」→ 名前は <code>order-sync-data</code>。</p>
+                        <p><b>3. サーバー（Worker）を作る</b><br>
+                        左メニュー「Compute」→「Workers &amp; Pages」→「Create application」→「Start with Hello World!」→ 名前は <code>order-sync</code> →「Deploy」。</p>
+                        <p><b>4. コードを差し替える</b><br>
+                        右上「…」→「Edit code」→ 元のコードを全部消して、下のコードを貼り付け →「Deploy」。</p>
+                        <textarea id="workerCodeText" readonly style="width:100%; height:120px; font-size:11px;">// 発注シミュレーター クラウド同期サーバー（Cloudflare Workers）
+// 必要な設定:
+//   KVバインディング名: SYNC_KV
+//   環境変数: PASSPHRASE（合言葉）
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, PUT, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Passphrase',
+};
+
+export default {
+  async fetch(request, env) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { headers: CORS });
+    }
+    if (request.headers.get('X-Passphrase') !== env.PASSPHRASE) {
+      return new Response('unauthorized', { status: 401, headers: CORS });
+    }
+    if (request.method === 'GET') {
+      const stored = await env.SYNC_KV.get('data');
+      if (!stored) return new Response('empty', { status: 404, headers: CORS });
+      return new Response(stored, {
+        headers: { ...CORS, 'Content-Type': 'application/json' },
+      });
+    }
+    if (request.method === 'PUT') {
+      const body = await request.json();
+      if (!body || !body.data || !body.updatedAt) {
+        return new Response('bad request', { status: 400, headers: CORS });
+      }
+      const stored = await env.SYNC_KV.get('data');
+      if (stored) {
+        const existing = JSON.parse(stored);
+        if (existing.updatedAt > body.updatedAt) {
+          return new Response(JSON.stringify(existing), {
+            status: 409,
+            headers: { ...CORS, 'Content-Type': 'application/json' },
+          });
+        }
+      }
+      await env.SYNC_KV.put('data', JSON.stringify(body));
+      return new Response('ok', { headers: CORS });
+    }
+    return new Response('method not allowed', { status: 405, headers: CORS });
+  },
+};
+</textarea>
+                        <button class="btn btn-outline" id="btn-copy-worker" style="margin-top:8px;">サーバー用コードをコピー</button>
+                        <p><b>5. 置き場所とつなぐ</b><br>
+                        Workerの画面でタブ「Settings」→「Bindings」→「+ Add binding」→ 左のリストで「KV namespace」→「Add Binding」→ Variable name に <code>SYNC_KV</code>、KV namespace で <code>order-sync-data</code> を選択 →「Add Binding」。</p>
+                        <p><b>6. 合言葉を設定する</b><br>
+                        同じSettings画面「Runtime variables and secrets」→「+ Add variable」→ Key に <code>PASSPHRASE</code>、Value に合言葉（英数字8文字以上推奨）、Secretにチェック →「Add variable and deploy」。</p>
+                        <p><b>7. アプリに入力する</b><br>
+                        発行されたURL（例：https://order-sync.○○.workers.dev）と合言葉、名前を、上のクラウド同期カードに入力して「設定を保存して同期」。最初に同期する端末のデータが正になります。最新データの端末から始めてください。</p>
+                        <p>※URLと合言葉は自店のスタッフだけに共有してください。他店と共有するとデータを上書きし合います。</p>
+                    </div>
+                </details>
             </div>
             <div class="card">
                 <button class="btn btn-outline" id="btn-force-update">アプリを最新版に更新</button>
