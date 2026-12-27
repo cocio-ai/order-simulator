@@ -1615,6 +1615,13 @@ document.addEventListener("DOMContentLoaded", () => {
                 this.lastPushedJson = '';
                 await this.pull();
             });
+            const copyBtn = document.getElementById('btn-copy-worker');
+            if (copyBtn) copyBtn.addEventListener('click', async () => {
+                const ta = document.getElementById('workerCodeText');
+                try { await navigator.clipboard.writeText(ta.value); copyBtn.textContent = 'コピーしました'; }
+                catch(e) { ta.select(); document.execCommand('copy'); copyBtn.textContent = 'コピーしました'; }
+                setTimeout(() => copyBtn.textContent = 'サーバー用コードをコピー', 2000);
+            });
             if (this.configured()) this.pull();
             else this.setStatus('未設定です');
         }
@@ -1740,3 +1747,4 @@ LINEなどに貼って送ってください。受け取った人は設定タブ�
         window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(()=>{}));
     }
 });
+9
